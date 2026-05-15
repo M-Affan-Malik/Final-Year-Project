@@ -29,6 +29,7 @@ from .llm import (
     generate_candidate_questions,
     score_interview_answers,
     evaluate_question_models,
+    evaluate_scoring_models,
 )
 from .email_notify import send_interview_invite_email
 from .resume_parser import (
@@ -1841,4 +1842,14 @@ async def evaluate_models(payload: dict):
         question_count=payload.get("question_count", 5),
     )
 
+    return result
+
+
+@app.post("/evaluate-scoring-models")
+async def evaluate_scoring_models_endpoint(payload: dict):
+    result = evaluate_scoring_models(
+        job_description=payload["job_description"],
+        items=payload["items"],
+        rubric=payload.get("rubric"),
+    )
     return result

@@ -224,7 +224,7 @@ def score_interview_answers(
     Returns JSON with overall + per-question scores (0-100) and feedback.
     """
     groq_api_key = os.getenv("GROQ_API_KEY")
-    groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
     if not groq_api_key:
         raise RuntimeError("GROQ_API_KEY is not set")
 
@@ -620,5 +620,282 @@ Generated Questions:
                 "duplicate_count (cosine > 0.9 pairs)",
             ],
             "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+        },
+    }
+
+
+def _score_with_single_model(
+    *,
+    job_description: str,
+    items: list[dict[str, Any]],
+    norm_rubric: list[dict[str, Any]],
+    model: str,
+    provider: str,
+) -> dict[str, Any]:
+    rubric_block = "\n".join(
+        f"- {c['label']} (key: {c['key']}, weight: {c['weight']:.2f})"
+        + (f" — {c['description']}" if c["description"] else "")
+        for c in norm_rubric
+    )
+    criterion_fields = ",\n      ".join(f'"{c["key"]}": <0-100>' for c in norm_rubric)
+
+    block = "\n".join(
+        f"- question_id: {it.get('question_id')}\n  prompt: {it.get('prompt', '')}\n  transcript: {it.get('transcript', '')}"
+        for it in items
+    )
+
+    user_prompt = f"""
+Job description:
+{job_description}
+
+Scoring rubric (score every criterion 0-100):
+{rubric_block}
+
+Per-question answers:
+{block}
+
+Return JSON only — one entry in `questions` for every question_id provided:
+{{
+  "overall": {{
+    "summary": "<2-4 sentences capturing strengths and weaknesses>"
+  }},
+  "questions": [
+    {{
+      "question_id": "<uuid string matching input>",
+      {criterion_fields},
+      "feedback": "<short feedback>"
+    }}
+  ]
+}}
+""".strip()
+
+    if provider == "google_ai_studio":
+        parsed = judge_with_gemma_google(
+            system_prompt=DEFAULT_SCORING_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            model_id=model,
+        )
+    else:
+        groq_api_key = os.getenv("GROQ_API_KEY")
+        if not groq_api_key:
+            raise RuntimeError("GROQ_API_KEY is not set")
+        client = Groq(api_key=groq_api_key)
+        completion = client.chat.completions.create(
+            model=model,
+            temperature=0.2,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": DEFAULT_SCORING_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+        parsed = _extract_json_object(completion.choices[0].message.content or "{}")
+
+    questions_out: list[dict[str, Any]] = []
+    for q in parsed.get("questions", []) or []:
+        if not isinstance(q, dict):
+            continue
+        weighted = 0.0
+        weight_sum = 0.0
+        for c in norm_rubric:
+            v = q.get(c["key"])
+            if isinstance(v, bool):
+                continue
+            try:
+                v_num = float(v)
+            except (TypeError, ValueError):
+                continue
+            v_num = max(0.0, min(100.0, v_num))
+            q[c["key"]] = round(v_num, 2)
+            weighted += v_num * c["weight"]
+            weight_sum += c["weight"]
+        q["score"] = round(weighted / weight_sum) if weight_sum > 0 else None
+        questions_out.append(q)
+
+    overall = parsed.get("overall") or {}
+    if not isinstance(overall, dict):
+        overall = {}
+    scored = [q["score"] for q in questions_out if isinstance(q.get("score"), (int, float))]
+    overall["score"] = round(sum(scored) / len(scored)) if scored else None
+    overall.setdefault("summary", "")
+
+    return {"overall": overall, "questions": questions_out}
+
+
+def evaluate_scoring_models(
+    *,
+    job_description: str,
+    items: list[dict[str, Any]],
+    rubric: list[dict[str, Any]] | None = None,
+    evaluator_model: str = "gemma-4-31b-it",
+) -> dict[str, Any]:
+    """
+    Score interview answers using all 6 models, then meta-evaluate which model
+    produced the most reliable, consistent, and high-quality scores.
+
+    Evaluator: Gemma 4 31B IT via Google AI Studio (strongest available judge).
+    Scoring criteria weights:
+      score_consistency 0.25 | feedback_quality 0.25 | criterion_discrimination 0.20
+      justification_accuracy 0.15 | overall_reliability 0.15
+    """
+    models_to_test = [
+        {"model": "openai/gpt-oss-20b", "provider": "groq"},
+        {"model": "openai/gpt-oss-120b", "provider": "groq"},
+        {"model": "llama-3.3-70b-versatile", "provider": "groq"},
+        {"model": "llama-3.1-8b-instant", "provider": "groq"},
+        {"model": "qwen/qwen3-32b", "provider": "groq"},
+        {"model": "gemma-4-31b-it", "provider": "google_ai_studio"},
+    ]
+
+    norm_rubric = _normalize_rubric(rubric)
+    scoring_results: list[dict[str, Any]] = []
+
+    for m in models_to_test:
+        try:
+            output = _score_with_single_model(
+                job_description=job_description,
+                items=items,
+                norm_rubric=norm_rubric,
+                model=m["model"],
+                provider=m["provider"],
+            )
+            scoring_results.append({
+                "model": m["model"],
+                "provider": m["provider"],
+                "scoring_output": output,
+                "scoring_error": None,
+            })
+        except Exception as exc:
+            scoring_results.append({
+                "model": m["model"],
+                "provider": m["provider"],
+                "scoring_output": {},
+                "scoring_error": str(exc),
+            })
+
+    model_names = [r["model"] for r in scoring_results]
+    evaluator_payload = [
+        {
+            "model": r["model"],
+            "scoring_output": r["scoring_output"],
+            "scoring_error": r["scoring_error"],
+        }
+        for r in scoring_results
+    ]
+
+    evaluator_system_prompt = (
+        "You are an expert meta-evaluator assessing the quality of AI scoring systems "
+        "for interview answers. Evaluate each model's scoring output for consistency, "
+        "feedback quality, and reliability. Return strict JSON only, no markdown."
+    )
+
+    evaluator_user_prompt = f"""
+Evaluate the scoring output from each model below.
+
+Score EVERY model in the list. If a model has a scoring_error, give it zeros and explain in weaknesses.
+You MUST return one result entry per model, in the same order.
+
+Models to score (in order): {json.dumps(model_names)}
+
+Evaluation criteria (0-100 each):
+- score_consistency: Are scores internally consistent across questions and criteria? Do similar-quality answers get similar scores?
+- feedback_quality: Is the per-question feedback specific, actionable, and aligned with the score given?
+- criterion_discrimination: Does the model differentiate meaningfully between criteria (not just give identical scores for all)?
+- justification_accuracy: Does the overall summary accurately reflect the per-question scores and actual answer quality?
+- overall_reliability: Would you trust this model's scores in a real hiring context?
+
+Return JSON only:
+{{
+  "results": [
+    {{
+      "model": "model name",
+      "score_consistency": 0,
+      "feedback_quality": 0,
+      "criterion_discrimination": 0,
+      "justification_accuracy": 0,
+      "overall_reliability": 0,
+      "strengths": "short explanation",
+      "weaknesses": "short explanation"
+    }}
+  ]
+}}
+
+Job Description:
+{job_description}
+
+Scoring Outputs Per Model:
+{json.dumps(evaluator_payload, indent=2)}
+""".strip()
+
+    try:
+        evaluation = judge_with_gemma_google(
+            system_prompt=evaluator_system_prompt,
+            user_prompt=evaluator_user_prompt,
+            model_id=evaluator_model,
+        )
+    except Exception:
+        evaluation = {}
+
+    scored_by_model = {
+        r.get("model"): r
+        for r in evaluation.get("results", [])
+        if isinstance(r, dict) and r.get("model")
+    }
+
+    results: list[dict[str, Any]] = []
+    for sr in scoring_results:
+        model_name = sr["model"]
+        judged = scored_by_model.get(model_name)
+        scoring_error = sr.get("scoring_error")
+
+        if judged is None:
+            judged = {
+                "model": model_name,
+                "score_consistency": 0,
+                "feedback_quality": 0,
+                "criterion_discrimination": 0,
+                "justification_accuracy": 0,
+                "overall_reliability": 0,
+                "strengths": "",
+                "weaknesses": (
+                    f"Scoring failed: {scoring_error}"
+                    if scoring_error
+                    else "Evaluator did not return a score for this model."
+                ),
+            }
+
+        judged["provider"] = sr["provider"]
+        judged["scoring_output"] = sr.get("scoring_output", {})
+        judged["scoring_error"] = scoring_error
+
+        try:
+            judged["llm_judge_score"] = round(
+                judged.get("score_consistency", 0) * 0.25
+                + judged.get("feedback_quality", 0) * 0.25
+                + judged.get("criterion_discrimination", 0) * 0.20
+                + judged.get("justification_accuracy", 0) * 0.15
+                + judged.get("overall_reliability", 0) * 0.15,
+                2,
+            )
+        except Exception:
+            judged["llm_judge_score"] = 0.0
+
+        results.append(judged)
+
+    results = sorted(results, key=lambda x: x.get("llm_judge_score", 0), reverse=True)
+
+    return {
+        "best_model": results[0]["model"] if results else None,
+        "results": results,
+        "evaluation_method": {
+            "llm_judge": evaluator_model,
+            "judge_provider": "google_ai_studio",
+            "criteria_weights": {
+                "score_consistency": 0.25,
+                "feedback_quality": 0.25,
+                "criterion_discrimination": 0.20,
+                "justification_accuracy": 0.15,
+                "overall_reliability": 0.15,
+            },
         },
     }
